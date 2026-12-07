@@ -28,7 +28,8 @@ handle on the app, and the only one that survives the video area being a single
 Metal-drawn view. But some controls exist *only* as on-screen HUD buttons with no
 menu item and no key shortcut — the info pane, and the `FULL SCRN` panel toggle —
 so those are reached by walking the window's **accessibility tree** and matching a
-button on its description. Channel up/down are arrow keys.
+button on its description. Channel up/down are `Watch ▸ Channel Up/Down` (Coax
+1.5.4+), falling back to the arrow keys on older builds.
 
 ## What you get
 
@@ -56,18 +57,26 @@ A web remote (the main thing), plus two other ways in — all on one dispatcher:
 | `list [category]` | the guide, as text |
 | `theme [retro\|modern]` | switch theme |
 | `wt` / `multi` | Watch Together / Multi-Window |
-| `vol <up\|down\|0-100>` / `mute` | system output volume — see the caveat below |
+| `vol <up\|down\|0-100>` / `mute` | system output volume; on an HDMI TV, `mute` is Coax's own — see below |
+| `timer [off\|10\|30\|60\|end]` | Coax's sleep timer; `end` stops after the programme on now, no argument cycles end → 30 → 60 → off |
 | `status` | what's on, both full screen states, volume |
 | `open` / `quit` | launch / quit Coax |
 | `screenoff` | put the display to sleep |
 | `help` | the list above |
 
-Categories: Genre, Studio, Decades, Recents, Director, Collections, Actors, Now
-Playing, Weather — matched loosely, so `nowplaying`, `now playing` and `now` all
+Categories: Genre, Studio, Decades, Recents, Director, Collections, Actors, Chaos,
+Now Playing, Weather — matched loosely, so `nowplaying`, `now playing` and `now` all
 work. Aliases exist for the obvious alternatives (`up`, `next`, `fs`, `shuffle`,
 `tune`, `guide`, `power`, `sleep`, …).
 
 ## Two full screens
+
+> **Coax 1.5.4** plays full screen in a second window, and Escape now takes the
+> app *window* out of macOS full screen instead of leaving the player. So `scrn
+> off` brings the guide window forward and presses the pane's **Bring Back**,
+> which is how Coax itself returns the stream to the guide. Entering, the info
+> toggle and the state read below are unchanged (1.5.4 labels the hidden info
+> pane `Show info pane`).
 
 Coax has two, they are independent, and mixing them up is the single most likely
 way to be confused by this remote — so:
@@ -188,11 +197,13 @@ This hands whoever reaches it control of your Mac, so:
 
 ## Notes and caveats
 
-**Volume may do nothing, and that's macOS.** If your Mac outputs to a TV over
-HDMI/DisplayPort, macOS exposes no software volume for it — `outputVolume()`
-returns `nil` and the set runs its own mixer. The remote detects this, greys the
-volume keys out and says which device is in charge, rather than reporting a level
-it can't change. On built-in speakers it works normally.
+**Volume may do nothing, and that's macOS; mute is Coax's own.** If your Mac
+outputs to a TV over HDMI/DisplayPort, macOS exposes no software volume for it —
+`outputVolume()` returns `nil` and the set runs its own mixer — so the volume keys
+grey out. (Coax 1.5.4's `Watch ▸ Volume Up/Down` change nothing audible here, so
+they aren't used.) `mute` then presses Coax's own Mute button in the guide's
+control column, which silences everything Coax plays, Weather music included.
+From the full-screen player it hops to the guide, presses, and hops back (~2.5 s).
 
 **Haptics: one tick, and only on iOS 17.4+.** WebKit never shipped
 `navigator.vibrate`, and iOS 26.5 patched the scripted-haptic trick, so a web
@@ -202,9 +213,32 @@ which clips hit-testing) so your finger lands on a real control and iOS ticks.
 Per-button *feels* only materialise where `navigator.vibrate` exists (Android);
 elsewhere the difference is carried by the press animation.
 
+**The channel guide** is a full-screen sheet over the remote: every channel by
+category, what's on now under each, the current channel highlighted, and a
+filter box (number, channel or film). The remote's keys each carry an invisible
+iOS switch for the haptic tick, and a finger that starts a scroll on one drags
+the switch instead, so the guide never sits under them: it has its own scrolling
+pane, and its rows are plain taps. It refetches when reopened after a minute.
+
 **Channel titles go stale.** Menu titles embed the current programme
 (`CH 113: Horror - Nope (6:45PM-9PM)`), so a lookup refetches the menus and
 retries once. That's why an occasional command takes a beat longer.
+
+**What's on comes from Coax's widget file.** Up to 1.5.3 Coax put the channel in
+its window title (`CH 113: Horror`). 1.5.4 titles the window after the library
+(`Film`) instead, but writes `now-playing.json` into its app group
+(`~/Library/Group Containers/group.pro.out-to-lunch.coax/`) for its new widgets,
+rewritten on every channel change. The remote reads the tuned channel, and the
+programme airing on it, from there. The file is the whole guide (~1 MB), and a
+full `hs.json` decode blocks Hammerspoon for seconds, so it is read raw and only
+when its mtime changes. The window title is still tried as a fallback for older
+builds.
+
+**Coax's own API is read-only.** 1.5.4 also ships a `coax` CLI
+(`Coax.app/Contents/Helpers/coax`) and an HTTP API on port 2629. Both are for
+lineups and schedules: there's no verb to tune, report the tuned channel, or touch
+either full screen. So they don't replace any of this, and `bin/coax` here is a
+different program that happens to share the name. Don't put both on your `PATH`.
 
 **Double-tap zoom** is disabled with `touch-action: manipulation`; pinch-zoom is
 deliberately left working.
@@ -215,7 +249,7 @@ Every command and reply is logged to `/tmp/coax_log`.
 
 | Route | Returns |
 |---|---|
-| `GET /api/status` | `{running, channel, num, name, panel, full, infoShown, device, volume, muted, canVolume}` |
+| `GET /api/status` | `{running, channel, num, name, now, panel, full, infoShown, coaxMuted, device, volume, muted, canVolume, sleepTimer}` — `now`, `coaxMuted` and `sleepTimer` need Coax 1.5.4+; `sleepTimer` is absent when off |
 | `GET /api/guide` | `[{num, name, cat, now}, …]` — `&fresh=1` bypasses the menu cache |
 | `GET /api/cmd?c=<cmd>` | `{reply, state}` |
 
@@ -246,15 +280,14 @@ server-side, so the container has to be able to reach the Mac.
 
 ## Not built
 
-- **Stream Options, the sleep timer and Coax's own Shuffle Chaos: reachable, just
-  not wired up.** An earlier version of this README claimed the accessibility tree
-  didn't expose them. It does — the guide HUD offers `Stream Options` and
-  `Sleep Timer` as described buttons, and `View ▸ Show Stream Options` (⌘⇧O) and
-  `Watch ▸ Shuffle Chaos` are plain menu items. So these are a few lines each
-  rather than a dead end; they're absent because nothing has needed them yet, and
-  they're untested. (The existing `chaos` command picks a random channel itself,
-  deliberately never the one already on, rather than using Coax's shuffle.)
-- TV volume would need HDMI-CEC hardware or the set's own network remote.
+- **Stream Options and Coax's own Shuffle Chaos: reachable, just not wired
+  up.** `Watch ▸ Stream Options` lists quality, audio tracks, subtitles and zoom
+  as plain menu items, and so is `Watch ▸ Shuffle Chaos`. These are a few lines
+  each; they're absent because nothing has needed them yet. (The existing `chaos`
+  command picks a random channel itself, deliberately never the one already on,
+  rather than using Coax's shuffle.)
+- **The TV's own volume** would need HDMI-CEC hardware, DDC, or the set's network
+  remote. Per-app volume (e.g. SoundSource) would also do, if it were scriptable.
 
 ## Licence
 

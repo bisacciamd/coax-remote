@@ -27,14 +27,21 @@ local CMD_FILE = "/tmp/coax_cmd"
 local LOG_FILE = "/tmp/coax_log"
 local SETTLE   = 0.2  -- seconds to let Coax come forward before driving it
 
--- Every submenu under Watch that holds channels.
+-- Every submenu under Watch that holds channels. "Chaos" arrived with Coax
+-- 1.5.4; a category missing from the running build is simply skipped.
 local CATEGORIES = { "Genre", "Studio", "Decades", "Recents", "Director",
-                     "Collections", "Actors", "Now Playing", "Weather" }
+                     "Collections", "Actors", "Chaos", "Now Playing", "Weather" }
+
+-- Coax 1.5.4+ writes the tuned channel and the whole guide here for its
+-- widgets, rewriting it on every channel change. It is the only reading of
+-- "what's on" left since 1.5.4 stopped putting the channel in the window title.
+local NOW_FILE = os.getenv("HOME") ..
+    "/Library/Group Containers/group.pro.out-to-lunch.coax/now-playing.json"
 
 -- Loaded up front so the `hs` CLI doesn't print "-- Loading extension: …" into
 -- the reply the phone is about to read.
 require("hs.application"); require("hs.audiodevice"); require("hs.eventtap")
-require("hs.alert"); require("hs.timer"); require("hs.pathwatcher")
+require("hs.alert"); require("hs.timer"); require("hs.pathwatcher"); require("hs.fs")
 local ax = require("hs.axuielement")
 
 local M = {}
@@ -173,10 +180,31 @@ local function findHudButton(a, wantDescs, node, depth)
     return nil
 end
 
+-- Coax 1.5.4 still has both HUD buttons in the guide's control column, with the
+-- same descriptions; while the full-screen player is up it exposes nothing, and
+-- the three-way read in panelIsFull covers that. (Its separate Window > Control
+-- Panel is no use here: opening it over full screen blanks the TV and closes
+-- the player.)
+
+-- Coax's own mute (1.5.4+): a guide-column button described "Mute"/"Unmute" —
+-- the label names the action, so "Unmute" means muted. It's the only mute that
+-- reaches Coax's audio (Weather music included) on an HDMI set.
+-- Last state seen, because the full-screen player hides the button.
+local coaxMutedKnown = nil
+
+local function coaxMuteButton(a)
+    local btn, d = findHudButton(a, { Mute = true, Unmute = true })
+    if d then coaxMutedKnown = (d == "Unmute") end
+    return btn, d
+end
+
 -- `want` = true / false / nil (toggle), like fullScreen().
 local function infoPane(a, want)
-    local btn, desc = findHudButton(a, { ["Hide info pane"] = true, ["Show Info"] = true })
-    if not btn then return "info pane control not found" end
+    local btn, desc = findHudButton(a, { ["Hide info pane"] = true, ["Show Info"] = true, ["Show info pane"] = true })
+    if not btn then
+        -- The info pane belongs to the guide; the full-screen player hides it.
+        return "info is a guide control — tap FULL SCRN to go back to the guide"
+    end
     local isShown = desc == "Hide info pane"  -- the label names the action, not the state
     if want == nil then want = not isShown end
     if want ~= isShown then btn:performAction("AXPress") end
@@ -202,6 +230,41 @@ local function panelIsFull(a)
     return true
 end
 
+-- Coax 1.5.4 plays full screen in a second window titled like the guide's, so
+-- while it's up the Window menu lists that title twice, the player's ticked.
+-- Leaving it: press the unticked entry (the guide window comes forward and its
+-- pane reads "Playing in Window"), then the pane's "Bring Back", which returns
+-- the stream to the pane and closes the player window — the same path Coax
+-- takes itself. Escape can't be used: it takes the guide window out of macOS
+-- full screen instead. Returns true if it applied (a 1.5.4 player was up).
+local function leavePlayerWindow(a)
+    local win = a:mainWindow()
+    local title = win and win:title()
+    if not title then return false end
+    local appEl = ax.applicationElement(a)
+    appEl:setTimeout(1)
+    local guideItem, count = nil, 0
+    for _, m in ipairs(appEl:attributeValue("AXMenuBar"):attributeValue("AXChildren") or {}) do
+        if m:attributeValue("AXTitle") == "Window" then
+            local menu = (m:attributeValue("AXChildren") or {})[1]
+            for _, item in ipairs(menu and menu:attributeValue("AXChildren") or {}) do
+                if item:attributeValue("AXTitle") == title then
+                    count = count + 1
+                    if (item:attributeValue("AXMenuItemMarkChar") or "") == "" then guideItem = item end
+                end
+            end
+        end
+    end
+    if count < 2 or not guideItem then return false end
+    guideItem:performAction("AXPress")
+    for _ = 1, 30 do                                   -- up to 1.5 s for the pane
+        hs.timer.usleep(50000)
+        local back = findHudButton(a, { ["Bring Back"] = true })
+        if back then back:performAction("AXPress"); return true end
+    end
+    return true
+end
+
 -- `want` = true / false / nil (toggle), like fullScreen().
 local function panelFullScreen(a, want)
     local isFull = panelIsFull(a)
@@ -211,9 +274,9 @@ local function panelFullScreen(a, want)
             local btn = findHudButton(a, { ["Enter Full Screen"] = true })
             if not btn then return "FULL SCRN button not on screen" end
             btn:performAction("AXPress")
-        else
-            -- Escape backs out of the player whether or not its HUD is still up.
-            -- "Back to Guide" can't: once the HUD hides there is no button to press.
+        elseif not leavePlayerWindow(a) then
+            -- Coax 1.5.3 and earlier: Escape backs out of the player whether or
+            -- not its HUD is still up ("Back to Guide" vanishes with the HUD).
             hs.eventtap.keyStroke({}, "escape")
         end
         -- Then wait for the view to actually swap. The web remote paints its key
@@ -221,7 +284,7 @@ local function panelFullScreen(a, want)
         -- takes a beat to tear down — returning early lights the key wrong until
         -- the next poll corrects it. Report what we observe, not what we asked
         -- for, so a press that didn't take says so.
-        for _ = 1, 12 do
+        for _ = 1, 20 do
             hs.timer.usleep(100000)
             isFull = panelIsFull(a)
             if isFull == want then break end
@@ -242,14 +305,167 @@ local function theme(a, want)
     return "theme " .. want:lower()
 end
 
--- Coax puts the current channel in its window title ("CH 113: Horror"). The
--- on-screen banner says the same thing, but only while windowed, so the title is
--- the one reading that survives full screen.
-local function nowPlaying(a)
-    for _, w in ipairs(a:allWindows()) do
-        local t = w:title()
-        if type(t) == "string" and t:match("^CH %d+") then return t end
+-- What's on: { num, name, now, title } or nil.
+--
+-- Coax up to 1.5.3 put the channel in its window title ("CH 113: Horror"). 1.5.4
+-- titles the window after the library instead ("Film"), but writes
+-- now-playing.json for its widgets. That file is ~1 MB — the full guide — and a
+-- full hs.json decode stalls Hammerspoon for seconds, so it's read raw, only
+-- when its mtime moves, and picked apart with balanced-brace patterns (key
+-- order changes from one write to the next, so nothing may assume it).
+local nowCache = { mtime = nil }
+
+local function fromNowFile()
+    local attr = hs.fs.attributes(NOW_FILE)
+    if not attr then return nil end
+    if nowCache.mtime ~= attr.modification then
+        local f = io.open(NOW_FILE, "r")
+        if not f then return nil end
+        local raw = f:read("*a"); f:close()
+        local num = tonumber(raw:match('"currentChannelNumber"%s*:%s*(%d+)') or "")
+        local block
+        if num then
+            -- Coax writes keys in no fixed order, so take whole channel objects
+            -- (balanced braces) and keep the one carrying this number.
+            local list = raw:match('"channels"%s*:%s*(%b[])') or ""
+            local want = '"channelNumber"%s*:%s*' .. num .. '[,}]'
+            for obj in list:sub(2):gmatch("%b{}") do
+                if obj:find(want) then block = obj; break end
+            end
+        end
+        nowCache = { mtime = attr.modification, num = num, block = block }
     end
+    if not nowCache.num then return nil end
+
+    local c = { num = nowCache.num, name = "" }
+    local block = nowCache.block or ""
+    c.name = (block:match('"channelTitle"%s*:%s*"(.-[^\\])"') or ""):gsub("\\/", "/")
+    -- ISO-8601 UTC strings compare correctly as plain strings.
+    local utcNow = os.date("!%Y-%m-%dT%H:%M:%SZ")
+    local progs = block:match('"programs"%s*:%s*(%b[])') or ""
+    for prog in progs:sub(2):gmatch("%b{}") do
+        local st = prog:match('"startTime"%s*:%s*"([^"]+)"')
+        local en = prog:match('"endTime"%s*:%s*"([^"]+)"')
+        if st and en and st <= utcNow and utcNow < en then
+            c.now = (prog:match('"title"%s*:%s*"(.-[^\\])"') or ""):gsub("\\/", "/")
+            break
+        end
+    end
+    c.title = c.name ~= "" and string.format("CH %d: %s", c.num, c.name)
+                         or string.format("CH %d", c.num)
+    return c
+end
+
+-- Weather and Now Playing aren't lineup channels, so now-playing.json has no
+-- entry for them — only the number. Their names come from the Watch menus,
+-- looked up at most once a minute per channel (a menu walk is ~0.3 s).
+local menuNames = {}
+
+local function nameFromMenus(a, num)
+    local hit = menuNames[num]
+    local now = hs.timer.secondsSinceEpoch()
+    if hit and now - hit.at < 60 then return hit end
+    hit = { at = now }
+    for _, c in ipairs(channels(a)) do
+        if c.num == num then hit.name = c.name; hit.now = c.now:gsub("%s*%b()$", ""); break end
+    end
+    menuNames[num] = hit
+    return hit
+end
+
+local function current(a)
+    local c = fromNowFile()
+    if c and c.name == "" then
+        local m = nameFromMenus(a, c.num)
+        if m.name then
+            c.name, c.now = m.name, c.now or m.now
+            c.title = string.format("CH %d: %s", c.num, c.name)
+        end
+    end
+    if c then return c end
+    for _, w in ipairs(a:allWindows()) do          -- Coax 1.5.3 and earlier
+        local t = w:title()
+        if type(t) == "string" and t:match("^CH %d+") then
+            local num, name = t:match("^CH (%d+):%s*(.*)$")
+            return { num = tonumber(num), name = name, title = t }
+        end
+    end
+end
+
+-- Reads one submenu straight off the AX menu bar: { {title, checked, el}, … }.
+-- getMenuItems() would walk all ~400 channel items too, which is far too slow
+-- for the phone's status poll; this touches a few dozen elements.
+local function submenu(a, path)
+    local node = ax.applicationElement(a)
+    node:setTimeout(1)
+    node = node:attributeValue("AXMenuBar")
+    for _, want in ipairs(path) do
+        if not node then return nil end
+        local hit
+        for _, kid in ipairs(node:attributeValue("AXChildren") or {}) do
+            if kid:attributeValue("AXTitle") == want then hit = kid; break end
+        end
+        if not hit then return nil end
+        node = (hit:attributeValue("AXChildren") or {})[1]   -- its AXMenu
+    end
+    if not node then return nil end
+    local out = {}
+    for _, item in ipairs(node:attributeValue("AXChildren") or {}) do
+        local title = item:attributeValue("AXTitle") or ""
+        if title ~= "" then
+            out[#out + 1] = { title = title, el = item,
+                              checked = (item:attributeValue("AXMenuItemMarkChar") or "") ~= "" }
+        end
+    end
+    return out
+end
+
+-- Coax 1.5.4's Watch > Sleep Timer: Off, 10 minutes, 30 minutes, 1 hour, and
+-- "End of <the programme on now>". Returns the checked entry's title, "Off",
+-- or nil on a build without the menu.
+local function sleepTimerState(a)
+    for _, i in ipairs(submenu(a, { "Watch", "Sleep Timer" }) or {}) do
+        if i.checked then return i.title end
+    end
+    return nil
+end
+
+-- `want`: "off" | "10" | "30" | "60"/"1h" | "end", or nil to cycle
+-- Off -> End of film -> 30 minutes -> 1 hour -> Off.
+local function sleepTimer(a, want)
+    local items = submenu(a, { "Watch", "Sleep Timer" })
+    if not items then return "this Coax has no sleep timer" end
+    local function find(test)
+        for _, i in ipairs(items) do if test(i.title) then return i end end
+    end
+    local byKey = {
+        off  = function(t) return t == "Off" end,
+        ["10"] = function(t) return t:match("^10 min") end,
+        ["30"] = function(t) return t:match("^30 min") end,
+        ["60"] = function(t) return t:match("^1 hour") end,
+        ["end"] = function(t) return t:match("^End of ") end,
+    }
+    want = (want or ""):lower():gsub("%s+", "")
+    want = ({ ["1h"] = "60", hour = "60", ["1hour"] = "60", none = "off", ["0"] = "off",
+              film = "end", movie = "end", show = "end" })[want] or want
+    if want == "" then
+        local t = "Off"
+        for _, i in ipairs(items) do if i.checked then t = i.title end end
+        if t == "Off" then want = "end"
+        elseif t:match("^End of ") then want = "30"
+        elseif t:match("^30 min") then want = "60"
+        else want = "off" end
+    end
+    local test = byKey[want]
+    if not test then return "usage: timer [off|10|30|60|end]" end
+    local item = find(test)
+    if not item then return "no sleep timer option '" .. want .. "' right now" end
+    -- Pick it by its live title: "End of …" names whatever is on this minute.
+    if not a:selectMenuItem({ "Watch", "Sleep Timer", item.title }) then
+        item.el:performAction("AXPress")
+    end
+    local now = sleepTimerState(a) or item.title
+    return now == "Off" and "sleep timer off" or ("sleep timer: " .. now)
 end
 
 -- A set on HDMI/DisplayPort — the Hisense this Mac drives — owns its own mixer:
@@ -260,7 +476,11 @@ local function noSoftwareVolume(dev)
     return string.format("%s controls its own volume — use the TV remote", dev:name())
 end
 
-local function volume(arg)
+-- Coax 1.5.4 added Watch > Volume Up/Down, but on this setup they change
+-- nothing audible: Coax logs every press, its own slider sat at 0% while a film
+-- played at full volume, and the Weather channel's music ignores them too. So
+-- they are deliberately not used; an HDMI set stays "use the TV remote".
+local function volume(arg, a)
     local dev = hs.audiodevice.defaultOutputDevice()
     if not dev then return "no audio output device" end
     local cur = dev:outputVolume()
@@ -309,8 +529,15 @@ end
 
 local H = {}
 
-H["u"] = function() hs.eventtap.keyStroke({}, "up");   return "channel up" end
-H["d"] = function() hs.eventtap.keyStroke({}, "down"); return "channel down" end
+-- Coax 1.5.4 added Watch > Channel Up/Down; older builds only had the arrow keys.
+H["u"] = function(a)
+    if not a:selectMenuItem({ "Watch", "Channel Up" }) then hs.eventtap.keyStroke({}, "up") end
+    return "channel up"
+end
+H["d"] = function(a)
+    if not a:selectMenuItem({ "Watch", "Channel Down" }) then hs.eventtap.keyStroke({}, "down") end
+    return "channel down"
+end
 
 -- The rarer of the two full screens: the app *window* against the desktop. On
 -- the TV this is set once and forgotten, which is why the remote hides it behind
@@ -360,10 +587,11 @@ H["chaos"] = function(a, arg)
     if arg ~= "" and not cat then return "unknown category '" .. arg .. "'" end
     -- Skip whatever is already on: a shuffle that lands where you started
     -- reads as a broken button.
-    local current = tonumber((nowPlaying(a) or ""):match("^CH (%d+)") or "")
+    local on = current(a)
+    local onNum = on and on.num
     local pool = {}
     for _, c in ipairs(channels(a)) do
-        if (not cat or c.cat == cat) and c.num ~= current then pool[#pool + 1] = c end
+        if (not cat or c.cat == cat) and c.num ~= onNum then pool[#pool + 1] = c end
     end
     if #pool == 0 then return "no channels found" end
     local pick = pool[math.random(#pool)]
@@ -394,12 +622,32 @@ H["multi"] = function(a)
     return a:selectMenuItem({ "View", "Multi-Window" }) and "multi-window" or "unavailable"
 end
 
-H["vol"]  = function(_, arg) return volume(arg ~= "" and arg or nil) end
-H["mute"] = function() return mute() end
+H["vol"]  = function(a, arg) return volume(arg ~= "" and arg or nil, a) end
+-- On an HDMI set macOS has no mute to give, so press Coax's own. That button
+-- lives in the guide, so from the full-screen player hop out, press, hop back.
+H["mute"] = function(a)
+    local dev = hs.audiodevice.defaultOutputDevice()
+    if dev and dev:outputMuted() ~= nil then return mute() end
+    local wasFull = panelIsFull(a)
+    if wasFull then panelFullScreen(a, false) end
+    local btn, d = coaxMuteButton(a)
+    local reply
+    if btn then
+        btn:performAction("AXPress")
+        coaxMutedKnown = (d ~= "Unmute")
+        reply = d == "Unmute" and "Coax unmuted" or "Coax muted"
+    else
+        reply = "Coax's mute button isn't on screen"
+    end
+    if wasFull then panelFullScreen(a, true) end
+    return reply
+end
 
 H["open"] = function(a) return a and "Coax is up" or "could not launch Coax" end
 
 H["quit"] = function(a) a:kill(); return "Coax quit" end
+
+H["timer"] = function(a, arg) return sleepTimer(a, arg ~= "" and arg or nil) end
 
 H["screenoff"] = function() hs.execute("pmset displaysleepnow"); return "display off" end
 
@@ -408,8 +656,10 @@ H["status"] = function()
     if not s.running then return "Coax is not running" end
     -- Two independent full screens, so name the one being reported. The window
     -- axis earns a word only when it's in the unusual state.
-    local bits = { s.channel or "no channel playing",
-                   s.panel and "panel full screen" or "panel in guide" }
+    local bits = { s.channel and (s.channel .. (s.now and (" — " .. s.now) or ""))
+                   or "no channel playing" }
+    bits[#bits + 1] = s.panel and "panel full screen" or "panel in guide"
+    if s.coaxMuted then bits[#bits + 1] = "Coax muted" end
     if not s.full then bits[#bits + 1] = "app windowed" end
     if not s.canVolume then
         bits[#bits + 1] = (s.device or "output") .. " volume"
@@ -418,6 +668,7 @@ H["status"] = function()
     else
         bits[#bits + 1] = string.format("vol %d%%", s.volume)
     end
+    if s.sleepTimer then bits[#bits + 1] = "sleep: " .. s.sleepTimer end
     return table.concat(bits, " | ")
 end
 
@@ -449,6 +700,7 @@ H["help"] = function()
         "wt                   Watch Together",
         "multi                Multi-Window",
         "vol <up|down|0-100>  set volume     mute   toggle mute",
+        "timer [off|10|30|60|end]  sleep timer; no arg cycles off/end/30/60",
         "status               what's playing, both full screen states, volume",
         "open | quit          launch / quit Coax",
         "screenoff            put the display to sleep",
@@ -469,6 +721,7 @@ local ALIAS = {
     category = "cat", genre = "cat",
     together = "wt", watchtogether = "wt",
     volume = "vol",
+    sleeptimer = "timer", stopafter = "timer",
     meteo = "weather", forecast = "weather",
     now = "whatson", nowplaying = "whatson", onnow = "whatson",
     recents = "recent", new = "recent",
@@ -490,22 +743,32 @@ function M.state()
     if not a then return { running = false } end
     local dev = hs.audiodevice.defaultOutputDevice()
     local level = dev and dev:outputVolume()
-    local channel = nowPlaying(a)
-    local num, name = (channel or ""):match("^CH (%d+):%s*(.*)$")
+    local c = current(a) or {}
     return {
         running   = true,
-        channel   = channel,
-        num       = tonumber(num),
-        name      = name,
+        channel   = c.title,
+        num       = c.num,
+        name      = c.name,
+        now       = c.now,
         full      = a:findMenuItem({ "View", "Exit Full Screen" }) ~= nil,
+        -- Only builds before 1.5.4 have a panel/info the remote can see; on
+        -- newer ones these stay nil and the phone drops those keys.
         panel     = panelIsFull(a),
-        infoShown = select(2, findHudButton(a, { ["Hide info pane"] = true, ["Show Info"] = true })) == "Hide info pane",
+        infoShown = select(2, findHudButton(a, { ["Hide info pane"] = true, ["Show Info"] = true, ["Show info pane"] = true })) == "Hide info pane",
+        -- Coax's in-app mute: true/false when its button is on screen (guide),
+        -- nil while the full-screen player hides it.
+        coaxMuted = (function() coaxMuteButton(a); return coaxMutedKnown end)(),
         device    = dev and dev:name() or nil,
         -- nil, not 0: an HDMI set has no software volume at all, and the remote
         -- greys its volume keys out rather than pretending they do something.
         volume    = level and math.floor(level + 0.5) or nil,
         muted     = dev and dev:outputMuted() or false,
         canVolume = level ~= nil,
+        -- nil when off, so the remote only lights the key when it's armed.
+        sleepTimer = (function()
+            local t = sleepTimerState(a)
+            if t and t ~= "Off" then return t end
+        end)(),
     }
 end
 
