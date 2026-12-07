@@ -91,6 +91,8 @@
   @keyframes hit-hero{from{background:#4a3609; transform:scale(.94)}}
   @keyframes hit-mode{from{background:var(--panel-hi); border-color:var(--amber)}}
 
+  [hidden]{display:none !important}   /* .key/.row set display, which beats the attribute */
+
   /* search + guide ------------------------------------------------------ */
   .find{display:flex; gap:8px; margin:14px 0 10px}
   input[type=text]{
@@ -101,26 +103,32 @@
   input[type=text]::placeholder{color:var(--dim)}
   .find .key{flex:0 0 auto; min-height:52px; padding:0 20px}
 
-  .guide{border:1px solid var(--line); border-radius:var(--r); overflow:hidden}
-  .guide summary{
-    list-style:none; padding:16px; font-size:13px; letter-spacing:.1em;
-    text-transform:uppercase; color:var(--dim); touch-action:manipulation;
-  }
-  .guide summary::-webkit-details-marker{display:none}
-  .guide[open] summary{border-bottom:1px solid var(--line); color:var(--ink)}
-  .list{max-height:46vh; overflow-y:auto; overscroll-behavior:contain;
-        -webkit-overflow-scrolling:touch}
+  .sheet{position:fixed; inset:0; z-index:20; background:var(--bg);
+         display:flex; flex-direction:column;
+         padding:env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left)}
+  .sheet-top{display:flex; gap:8px; padding:12px; border-bottom:1px solid var(--line)}
+  .sheet-top input{min-height:48px}
+  .close{flex:0 0 52px; font:inherit; font-size:20px; color:var(--ink); background:var(--panel);
+         border:1px solid var(--line); border-radius:var(--r)}
+  .list{flex:1; overflow-y:auto; -webkit-overflow-scrolling:touch; overscroll-behavior:contain;
+        touch-action:pan-y; padding-bottom:env(safe-area-inset-bottom)}
+  .gcat{position:sticky; top:0; z-index:1; background:var(--bg);
+        padding:8px 16px; font-size:11px; letter-spacing:.14em; text-transform:uppercase;
+        color:var(--dim); border-bottom:1px solid var(--line)}
   .row{
-    position:relative; display:flex; gap:12px; align-items:baseline;
-    border-bottom:1px solid var(--line); min-height:56px; padding:10px 16px;
-    font-size:15px; touch-action:manipulation;
+    position:relative; display:flex; gap:12px; align-items:center;
+    border-bottom:1px solid var(--line); min-height:56px; padding:8px 16px;
+    font-size:15px; touch-action:pan-y; cursor:pointer;
   }
   .row:last-child{border-bottom:0}
   .row.hit{animation:hit .18s ease-out}
-  .row b{color:var(--amber); font-weight:400; flex:0 0 46px}
-  .row span{color:var(--dim); font-size:13px}
-  .row i{font-style:normal; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
-  .row .hap{clip-path:inset(0)}
+  .row.on{background:rgba(255,176,0,.08)}
+  .row.on b::after{content:" ●"; font-size:9px; vertical-align:middle}
+  .row b{color:var(--amber); font-weight:400; flex:0 0 58px; font-variant-numeric:tabular-nums}
+  .row .txt{flex:1; min-width:0}
+  .row i{display:block; font-style:normal; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .row em{display:block; font-style:normal; color:var(--dim); font-size:12px; margin-top:2px;
+          overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
 
   /* Offscreen pair for the pre-26.5 scripted tick. Kept in the layout (not
      display:none) or WebKit won't fire the haptic at all. */
@@ -172,9 +180,14 @@
     </div>
   </div>
 
-  <div class="grid g1">
+  <div class="grid g2" id="row-info">
     <div class="key" id="key-info" data-cmd="info" data-feel="mode">ⓘ info panel
       <input type="checkbox" switch class="hap" aria-label="Toggle the info and EPG overlay">
+    </div>
+    <div class="key" id="key-sleep" data-cmd="timer" data-feel="mode">
+      <span>☾ sleep<small id="sleep-sub">off</small></span>
+      <input type="checkbox" switch class="hap"
+             aria-label="Sleep timer. Each tap cycles: end of this programme, 30 minutes, 1 hour, off.">
     </div>
   </div>
 
@@ -185,7 +198,7 @@
     <div class="key vol" data-cmd="vol up" data-feel="fine">vol +
       <input type="checkbox" switch class="hap" aria-label="Volume up">
     </div>
-    <div class="key vol" id="key-mute" data-cmd="mute" data-feel="toggle">mute
+    <div class="key mute" id="key-mute" data-cmd="mute" data-feel="toggle">mute
       <input type="checkbox" switch class="hap" aria-label="Toggle mute">
     </div>
     <div class="key" data-cmd="theme" data-feel="mode">theme
@@ -213,10 +226,23 @@
     </div>
   </div>
 
-  <details class="guide" id="guide">
-    <summary>▸ channel guide</summary>
+  <div class="grid g1">
+    <div class="key" data-act="guide" data-feel="mode">▤ channel guide
+      <input type="checkbox" switch class="hap" aria-label="Open the channel guide">
+    </div>
+  </div>
+
+  <!-- A sheet over the remote, not a section below it: the list scrolls in its
+       own pane, so no key (and no key's .hap switch) is ever under the finger
+       that scrolls it. -->
+  <div class="sheet" id="guide" hidden role="dialog" aria-label="Channel guide">
+    <div class="sheet-top">
+      <input type="text" id="gq" placeholder="filter: number, channel, film…"
+             autocapitalize="off" autocorrect="off" enterkeyhint="done">
+      <button type="button" class="close" id="guide-close" aria-label="Close the guide">✕</button>
+    </div>
     <div class="list" id="list"></div>
-  </details>
+  </div>
 
 </div>
 
@@ -292,6 +318,7 @@ function activate(key){
   key.classList.add('hit');
 
   if(key.dataset.act === 'find') return runSearch();
+  if(key.dataset.act === 'guide') return openGuide();
   send(key.dataset.cmd, key.dataset.feel === 'transport' || key.dataset.feel === 'fine');
 }
 
@@ -373,24 +400,33 @@ function paint(s){
     $('meta').textContent = 'press any button to launch';
     return;
   }
-  // Coax blanks its window title for a beat while it tunes — don't flash
+  // The channel can be missing for a beat while Coax tunes — don't flash
   // "no channel" at someone who just pressed a button.
   $('ch').textContent = s.channel || 'tuning…';
-  $('prog').textContent = s.name || '';
+  // What's airing (Coax 1.5.4+); older builds only give the channel name.
+  $('prog').textContent = s.now || s.name || '';
   // Two full screens to report. The window one is set once on the TV, so it
   // only earns a word when it's in the state you didn't leave it in.
   const bits = [s.panel ? 'full scrn' : 'in guide'];
   if(!s.full) bits.push('app windowed');
   // canVolume is false on an HDMI set, which runs its own mixer — grey the
   // volume keys out rather than let them lie about a level they can't change.
+  if(s.coaxMuted) bits.push('coax muted');
   if(s.canVolume) bits.push(s.muted ? 'muted' : `vol ${s.volume}%`);
   else bits.push(`${s.device || 'output'} volume`);
+  if(s.sleepTimer) bits.push('☾ ' + (s.sleepTimer.startsWith('End of') ? 'after this' : s.sleepTimer));
   $('meta').textContent = bits.join('  ·  ');
   // Lit for the tap's axis (the panel), not the hold's.
   $('key-full').classList.toggle('on', !!s.panel);
   $('key-info').classList.toggle('on', !!s.infoShown);
-  $('key-mute').classList.toggle('on', !!s.muted && s.canVolume);
+  onAir = s.num;
+  document.querySelectorAll('#list .row').forEach(r => r.classList.toggle('on', +r.dataset.num === s.num));
+  // On the HDMI set, mute is Coax's own (the Mac has none to give).
+  $('key-mute').classList.toggle('on', s.canVolume ? !!s.muted : !!s.coaxMuted);
   document.querySelectorAll('.vol').forEach(k => k.classList.toggle('dead', !s.canVolume));
+  $('key-sleep').classList.toggle('on', !!s.sleepTimer);
+  $('sleep-sub').textContent = !s.sleepTimer ? 'off'
+    : s.sleepTimer.startsWith('End of') ? 'after this' : s.sleepTimer.replace(' minutes', ' min');
 }
 
 async function send(cmd, quiet){
@@ -398,7 +434,7 @@ async function send(cmd, quiet){
     const r = await api('/api/cmd', { c: cmd });
     if(r.state) paint(r.state);
     if(!quiet && r.reply) toast(r.reply);
-    setTimeout(refresh, 1200);   // tuning takes a moment to reach the title
+    setTimeout(refresh, 1200);   // tuning takes a moment to reach now-playing.json
   }catch(e){ toast(e.message); }
 }
 
@@ -418,32 +454,82 @@ $('q').addEventListener('keydown', e => {
   if(e.key === 'Enter'){ e.preventDefault(); haptic('tune'); runSearch(); }
 });
 
-/* the guide is ~150 rows, so only fetch it when it's actually opened --------- */
-let guideLoaded = false;
-$('guide').addEventListener('toggle', async () => {
-  if(!$('guide').open || guideLoaded) return;
-  try{
-    const chans = await api('/api/guide');
-    $('list').innerHTML = '';
-    for(const c of chans){
-      const row = document.createElement('div');
-      row.className = 'row';
-      row.dataset.cmd = 'ch ' + c.num;
-      row.dataset.feel = 'tune';
-      row.innerHTML = '<b></b><i></i><span></span>' +
-        '<input type="checkbox" switch class="hap">';
-      row.querySelector('b').textContent = c.num;
-      row.querySelector('i').textContent = c.name;
-      row.querySelector('span').textContent = c.cat;
-      row.querySelector('.hap').setAttribute('aria-label', `Tune to ${c.num} ${c.name}`);
-      $('list').appendChild(row);
-    }
-    guideLoaded = true;
-  }catch(e){ toast(e.message); }
-});
+/* the guide: ~400 rows, fetched when opened and again once it's a minute old,
+   because each row names the programme on now. ---------------------------- */
+let guideAt = 0, onAir = null;
 
-// Tuning from the guide closes it; do it after the change handler has fired.
-$('list').addEventListener('change', () => setTimeout(() => $('guide').open = false, 120));
+function renderGuide(chans){
+  const list = $('list');
+  list.innerHTML = '';
+  let cat = null;
+  for(const c of chans){                 // sorted by number; each category is a range
+    if(c.cat !== cat){
+      cat = c.cat;
+      const h = document.createElement('div');
+      h.className = 'gcat'; h.textContent = cat;
+      list.appendChild(h);
+    }
+    const row = document.createElement('div');
+    row.className = 'row' + (c.num === onAir ? ' on' : '');
+    row.dataset.cmd = 'ch ' + c.num;
+    row.dataset.num = c.num;
+    row.dataset.feel = 'tune';
+    row.dataset.find = `${c.num} ${c.name} ${c.now || ''} ${c.cat}`.toLowerCase();
+    row.setAttribute('role', 'button');
+    row.setAttribute('aria-label', `Tune to ${c.num} ${c.name}`);
+    row.innerHTML = '<b></b><div class="txt"><i></i><em></em></div>';
+    row.querySelector('b').textContent = c.num;
+    row.querySelector('i').textContent = c.name;
+    row.querySelector('em').textContent = c.now || '';
+    list.appendChild(row);
+  }
+  filterGuide();
+}
+
+function filterGuide(){
+  const q = $('gq').value.trim().toLowerCase();
+  let header = null, shown = 0;
+  for(const el of $('list').children){
+    if(el.classList.contains('gcat')){
+      if(header) header.hidden = shown === 0;
+      header = el; shown = 0; continue;
+    }
+    const hit = !q || el.dataset.find.includes(q);
+    el.hidden = !hit;
+    if(hit) shown++;
+  }
+  if(header) header.hidden = shown === 0;
+}
+$('gq').addEventListener('input', filterGuide);
+
+async function openGuide(){
+  $('guide').hidden = false;
+  document.body.style.overflow = 'hidden';     // the remote stays put underneath
+  if(Date.now() - guideAt < 60000){ scrollToOnAir(); return; }
+  try{
+    renderGuide(await api('/api/guide', guideAt ? { fresh: 1 } : {}));
+    guideAt = Date.now();
+    scrollToOnAir();
+  }catch(e){ toast(e.message); }
+}
+
+function closeGuide(){
+  $('guide').hidden = true;
+  document.body.style.overflow = '';
+  $('gq').blur();
+}
+
+function scrollToOnAir(){
+  const on = $('list').querySelector('.row.on');
+  if(on && !$('gq').value) on.scrollIntoView({ block: 'center' });
+}
+
+$('guide-close').addEventListener('click', closeGuide);
+
+// A row tunes (through the shared click handler) and closes the sheet.
+$('list').addEventListener('click', e => {
+  if(e.target.closest('.row')) setTimeout(closeGuide, 150);
+});
 
 refresh();
 setInterval(() => { if(!document.hidden) refresh(); }, 6000);
